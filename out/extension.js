@@ -36,6 +36,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.activate = activate;
 exports.deactivate = deactivate;
 const vscode = __importStar(require("vscode"));
+const TreeDataProvider_1 = require("./TreeView/TreeDataProvider");
+const TreeItem_1 = require("./TreeView/TreeItem");
 const READABILITY_FORMULA_KEY = 'readingrainbow.readabilityFormula';
 const DEFAULT_READABILITY_FORMULA_FUNCTION = 'colemanLiauIndex';
 const readabilityFormulas = {
@@ -102,69 +104,159 @@ function getGradeLevelInfo(rawIndex) {
         }
     }
 }
+// Dale-Chall scores aren't grade numbers. They map to grade bands:
+// https://en.wikipedia.org/wiki/Dale%E2%80%93Chall_readability_formula
+// Each band uses the color of its highest grade.
+function getDaleChallGradeLevelInfo(score) {
+    const band = (name, color) => ({
+        name,
+        color,
+    });
+    switch (true) {
+        case score < 5:
+            return band('Fourth grade or below', GradeLevels.Fourth.color);
+        case score < 6:
+            return band('Fifth–Sixth grade', GradeLevels.Sixth.color);
+        case score < 7:
+            return band('Seventh–Eighth grade', GradeLevels.Eighth.color);
+        case score < 8:
+            return band('Ninth–Tenth grade', GradeLevels.Tenth.color);
+        case score < 9:
+            return band('Eleventh–Twelfth grade', GradeLevels.Twelfth.color);
+        case score < 10:
+            return GradeLevels.Undergrad;
+        default:
+            return GradeLevels.Postgrad;
+    }
+}
+const NO_TEXT = { name: 'No text found', color: '#ffffff' };
+const NOT_ENOUGH_TEXT = {
+    name: 'Not enough text',
+    color: '#ffffff',
+};
+function isPlainTextEditor(editor) {
+    return editor?.document.languageId === 'plaintext';
+}
+async function calculateReadability(formula, bodyText) {
+    // Check if bodyText is empty before getting the grade level info to avoid unecessary calculation
+    // and because the text-readability library will return `NaN` for Coleman-Liau Index if `bodyText` is empty
+    // Opened PR to fix here: https://github.com/clearnote01/readability/pull/16
+    if (!bodyText.trim()) {
+        return { gradeLevelInfo: NO_TEXT };
+    }
+    const readability = await import('text-readability');
+    const rawScore = readability.default[formula](bodyText);
+    // Some formulas return NaN or Infinity for very short text
+    if (!Number.isFinite(rawScore)) {
+        return { gradeLevelInfo: NOT_ENOUGH_TEXT };
+    }
+    const gradeLevelInfo = formula === 'daleChallReadabilityScore'
+        ? getDaleChallGradeLevelInfo(rawScore)
+        : getGradeLevelInfo(rawScore);
+    return { gradeLevelInfo, rawScore };
+}
 async function updateStatusBarItem(formula) {
     try {
-        const readability = await import('text-readability');
-        const rs = readability.default;
         const editor = vscode.window.activeTextEditor;
-        const bodyText = editor?.document.getText() ?? '';
-        const readabilityFormula = Object.values(readabilityFormulas).find((f) => f.function === formula);
-        let gradeLevelInfo;
-        // Check if bodyText is empty before getting the grade level info to avoid unecessary calculation
-        // and because the text-readability library will return `NaN` for Coleman-Liau Index if `bodyText` is empty
-        // Opened PR to fix here: https://github.com/clearnote01/readability/pull/16
-        if (bodyText) {
-            const readabilityIndex = rs[readabilityFormula?.function](bodyText);
-            gradeLevelInfo = getGradeLevelInfo(readabilityIndex);
-        }
-        else {
-            gradeLevelInfo = { name: 'No text found', color: '#ffffff' };
-        }
-        if (editor?.document?.languageId === 'plaintext') {
-            statusBarItem.text = gradeLevelInfo.name;
-            statusBarItem.tooltip = new vscode.MarkdownString(gradeLevelInfo.name === 'No text found'
-                ? `Enter some text to see the readability of this document using the ${readabilityFormula?.name}.`
-                : `The document's readability is at the ${gradeLevelInfo.name} level using the ${readabilityFormula?.name}.`);
-            statusBarItem.color = gradeLevelInfo.color;
-            statusBarItem.command = 'readingrainbow.quickPickAction';
-            statusBarItem.show();
-        }
-        else {
+        if (!isPlainTextEditor(editor)) {
             statusBarItem.hide();
+            return;
         }
+        const readabilityFormula = readabilityFormulas[formula];
+        const { gradeLevelInfo } = await calculateReadability(formula, editor.document.getText());
+        statusBarItem.text = gradeLevelInfo.name;
+        statusBarItem.tooltip = new vscode.MarkdownString(gradeLevelInfo === NO_TEXT
+            ? `Enter some text to see the readability of this document using the ${readabilityFormula.name}.`
+            : gradeLevelInfo === NOT_ENOUGH_TEXT
+                ? `Enter more text to see the readability of this document using the ${readabilityFormula.name}.`
+                : `The document's readability is at the ${gradeLevelInfo.name} level using the ${readabilityFormula.name}.`);
+        statusBarItem.color = gradeLevelInfo.color;
+        statusBarItem.command = 'readingrainbow.quickPickAction';
+        statusBarItem.show();
     }
     catch (error) {
         console.error('Error updating status bar item:', error);
     }
 }
+async function updateTreeView(treeDataProvider, selectedFormula) {
+    try {
+        const editor = vscode.window.activeTextEditor;
+        const bodyText = isPlainTextEditor(editor)
+            ? editor.document.getText()
+            : '';
+        // The view's welcome text in package.json depends on this context key
+        const state = !isPlainTextEditor(editor)
+            ? 'noEditor'
+            : !bodyText.trim()
+                ? 'noText'
+                : 'ready';
+        await vscode.commands.executeCommand('setContext', 'readingrainbow.treeViewState', state);
+        if (state !== 'ready') {
+            treeDataProvider.setItems([]);
+            return;
+        }
+        const formulaKeys = Object.keys(readabilityFormulas);
+        const items = await Promise.all(formulaKeys.map(async (formulaKey) => {
+            const { gradeLevelInfo, rawScore } = await calculateReadability(formulaKey, bodyText);
+            return new TreeItem_1.TreeItem({
+                formulaKey,
+                formulaName: readabilityFormulas[formulaKey].name,
+                gradeLevelName: gradeLevelInfo.name,
+                rawScore,
+                isSelected: formulaKey === selectedFormula,
+                selectCommand: 'readingrainbow.selectFormula',
+            });
+        }));
+        treeDataProvider.setItems(items);
+    }
+    catch (error) {
+        console.error('Error updating tree view:', error);
+    }
+}
 async function activate(context) {
-    const getCurrentFormula = () => context.globalState.get(READABILITY_FORMULA_KEY) ??
-        DEFAULT_READABILITY_FORMULA_FUNCTION;
+    const getCurrentFormula = () => {
+        const stored = context.globalState.get(READABILITY_FORMULA_KEY);
+        return stored && stored in readabilityFormulas
+            ? stored
+            : DEFAULT_READABILITY_FORMULA_FUNCTION;
+    };
     statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 200);
+    const treeDataProvider = new TreeDataProvider_1.TreeDataProvider();
+    const treeViewRegistration = vscode.window.registerTreeDataProvider('readingrainbow.treeView', treeDataProvider);
+    const updateAll = async () => {
+        const formula = getCurrentFormula();
+        await Promise.all([
+            updateStatusBarItem(formula),
+            updateTreeView(treeDataProvider, formula),
+        ]);
+    };
+    const selectFormula = async (formula) => {
+        await context.globalState.update(READABILITY_FORMULA_KEY, formula);
+        await updateAll();
+    };
     const documentChangedEvent = vscode.workspace.onDidChangeTextDocument(async (event) => {
-        if (event.document.languageId === 'plaintext') {
-            await updateStatusBarItem(getCurrentFormula());
+        if (event.document === vscode.window.activeTextEditor?.document) {
+            await updateAll();
         }
     });
-    const clickCommand = vscode.commands.registerCommand('readingrainbow.quickPickAction', () => {
-        vscode.window
-            .showQuickPick(Object.values(readabilityFormulas).map((f) => f.name), {
+    const activeEditorChangedEvent = vscode.window.onDidChangeActiveTextEditor(updateAll);
+    const clickCommand = vscode.commands.registerCommand('readingrainbow.quickPickAction', async () => {
+        const selectedFormula = await vscode.window.showQuickPick(Object.values(readabilityFormulas).map((f) => f.name), {
             placeHolder: 'Select a formula with which to calculate readability',
-        })
-            .then(async (selectedFormula) => {
-            if (selectedFormula) {
-                const formula = Object.values(readabilityFormulas).find((f) => f.name === selectedFormula)
-                    ?.function;
-                context.globalState.update(READABILITY_FORMULA_KEY, formula);
-                await updateStatusBarItem(formula);
-            }
         });
+        const formula = Object.values(readabilityFormulas).find((f) => f.name === selectedFormula)?.function;
+        if (formula) {
+            await selectFormula(formula);
+        }
     });
-    const activeEditorChangedEvent = vscode.window.onDidChangeActiveTextEditor(async () => {
-        await updateStatusBarItem(getCurrentFormula());
+    const selectFormulaCommand = vscode.commands.registerCommand('readingrainbow.selectFormula', async (formula) => {
+        if (formula in readabilityFormulas) {
+            await selectFormula(formula);
+        }
     });
-    context.subscriptions.push(statusBarItem, documentChangedEvent, activeEditorChangedEvent, clickCommand);
-    await updateStatusBarItem(getCurrentFormula());
+    const refreshTreeViewCommand = vscode.commands.registerCommand('readingrainbow.refreshTreeView', updateAll);
+    context.subscriptions.push(statusBarItem, documentChangedEvent, activeEditorChangedEvent, clickCommand, treeViewRegistration, treeDataProvider, selectFormulaCommand, refreshTreeViewCommand);
+    await updateAll();
 }
 function deactivate() {
     if (statusBarItem) {

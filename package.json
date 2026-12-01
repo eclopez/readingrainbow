@@ -26,6 +26,50 @@
       {
         "command": "readingrainbow.quickPickAction",
         "title": "Reading Rainbow Change Formula"
+      },
+      {
+        "command": "readingrainbow.refreshTreeView",
+        "title": "Reading Rainbow Refresh Readability",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "readingrainbow.selectFormula",
+        "title": "Use This Formula"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "readingrainbow.selectFormula",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "readingrainbow.refreshTreeView",
+          "when": "view == readingrainbow.treeView",
+          "group": "navigation"
+        }
+      ]
+    },
+    "views": {
+      "explorer": [
+        {
+          "id": "readingrainbow.treeView",
+          "name": "Reading Rainbow"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "readingrainbow.treeView",
+        "contents": "Open a plain text (.txt) file to see its readability under each formula.",
+        "when": "readingrainbow.treeViewState != noText"
+      },
+      {
+        "view": "readingrainbow.treeView",
+        "contents": "Enter some text to see this document's readability under each formula.",
+        "when": "readingrainbow.treeViewState == noText"
       }
     ]
   },
